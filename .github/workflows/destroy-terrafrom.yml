@@ -1,30 +1,108 @@
+
 name: Terraform Destroy
 
 on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type "destroy" to confirm deletion'
+        description: 'Type "destroy" to confirm infrastructure deletion'
         required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lyken-production-infrastructure
+  cancel-in-progress: false
 
 jobs:
+
   destroy:
+    name: Destroy Production Infrastructure
+
     runs-on: ubuntu-latest
-    if: github.event.inputs.confirm == 'destroy'
+
+    environment: production
+
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'destroy'
+
     steps:
-      - name: Checkout
+
+      # 1. Checkout repository
+
+      - name: Checkout code
         uses: actions/checkout@v4
+
+      # 2. Install same Terraform version
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      # 3. Configure AWS credentials BEFORE Terraform init
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      # 4. Verify AWS identity
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # 5. Check required configuration
+
+      - name: Check Required Configuration
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          test -n "$TF_STATE_BUCKET" || {
+            echo "TF_STATE_BUCKET is missing"
+            exit 1
+          }
+
+          test -n "$AWS_REGION" || {
+            echo "AWS_REGION is missing"
+            exit 1
+          }
+
+      # 6. Initialize the SAME production backend
 
       - name: Terraform Init
-        run: terraform init
+        working-directory: terraform/environments/prod
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          terraform init \
+            -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=lyken/prod/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # 7. Destroy infrastructure
 
       - name: Terraform Destroy
-        run: terraform destroy -auto-approve
+        working-directory: terraform/environments/prod
         env:
-          # Required AWS/Azure credentials for authentication
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}   
+          TF_VAR_aws_region: ${{ secrets.AWS_REGION }}
+          TF_VAR_ses_from_email: ${{ vars.SES_FROM_EMAIL }}
+          TF_VAR_notification_to_email: ${{ vars.NOTIFICATION_TO_EMAIL }}
+        run: |
+          terraform destroy \
+            -input=false \
+            -auto-approve
+
+      # 8. Destroy summary
+
+      - name: Destroy Summary
+        run: |
+          echo "Production infrastructure destroy command completed." >> "$GITHUB_STEP_SUMMARY"
